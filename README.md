@@ -46,6 +46,10 @@ another adb). When a command is allowed, stdout, stderr and the exit code are th
 
 `./gradlew installDebug` installs on EVERY connected device and calls the SDK adb directly, bypassing the guard. Use it to build only, then `adb -s <serial> install -r <apk>`.
 
+## Releases
+
+A GitHub Actions workflow (`release.yml`) runs on the 1st of each month (06:00 UTC) and on demand: `gh workflow run release.yml`. It runs shellcheck (warning level and above) and the tests; if there are commits since the last tag it creates a tag, a GitHub Release (notes = commit subjects since the previous tag) and a tar.gz asset with its sha256. With nothing new it exits green with "no changes since <tag>" and publishes nothing. Tags are date-based, `vYYYY.MM.N` (N counts releases in the month): a shell tool has no API to version, so the date is the honest signal. `test.yml` runs shellcheck and the tests on every push and pull request.
+
 ## License
 
 GPL-3.0-or-later, see `LICENSE` and `NOTICE`.

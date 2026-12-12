@@ -145,7 +145,7 @@ protected_ok() {
     shell)
       [ -n "$SH" ] || return 1
       [[ "$SH" == *[\`\<\>\&]* || "$SH" == *'$('* ]] && return 1
-      local idx=0 seg
+      local seg
       [[ "$SH" == *\;* ]] && return 1
       # segments: the first is the command, the others must be read-only filters
       local first_seg=1 W
