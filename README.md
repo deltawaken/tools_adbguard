@@ -1,7 +1,7 @@
 # adbguard
 
 A drop-in guard in front of `adb` for machines where several agents, scripts and people drive many
-phones (plus a personal phone and an emulator) through ONE adb server.
+phones through ONE adb server.
 
 It prevents: a loop over `adb devices` hitting every phone, a wrong `-s`, a dangerous command on the
 wrong device, and a global command (`kill-server`, `reconnect`) cutting everyone's in-flight work.
