@@ -1,0 +1,95 @@
+// adbguard Gradle init script. See README.md ("Gradle").
+//
+// Android Gradle Plugin install/uninstall/instrumented-test tasks talk to the adb SERVER through ddmlib, not through
+// the adb CLI, so bin/adb never sees them. Without ANDROID_SERIAL they act on EVERY connected device.
+// This script refuses, before any task runs, a task graph that contains such a task unless ANDROID_SERIAL names
+// exactly one device, and that device is not protected (same config file as bin/adb).
+//
+// Install machine-wide:  ln -sfn <repo>/gradle/adbguard.init.gradle ~/.gradle/init.d/adbguard.init.gradle
+// One-off:               ./gradlew --init-script <repo>/gradle/adbguard.init.gradle installDebug
+
+import java.time.OffsetDateTime
+
+def adbguardEnv = { String name -> System.getenv(name) ?: '' }
+
+// Config: the same file bin/adb sources. Parsed, never executed: only KEY=value lines (optionally "export", optionally
+// quoted); no expansion. The last assignment wins, as in bash.
+def adbguardConfPath = {
+    def c = adbguardEnv('ADBGUARD_CONF')
+    if (c) return c
+    def xdg = adbguardEnv('XDG_CONFIG_HOME')
+    return (xdg ?: (System.getProperty('user.home') + '/.config')) + '/adbguard/adbguard.conf'
+}
+
+def adbguardParseConf = { File f ->
+    def vals = [:]
+    f.eachLine('UTF-8') { String raw ->
+        def m = (raw =~ /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/)
+        if (!m.matches()) return
+        String v = m.group(2).trim()
+        if (v.length() >= 2 && (v.startsWith('"') || v.startsWith("'"))) {
+            String q = v.substring(0, 1)
+            int end = v.indexOf(q, 1)
+            v = end > 0 ? v.substring(1, end) : v.substring(1)
+        } else {
+            int hash = v.indexOf(' #')
+            if (hash >= 0) v = v.substring(0, hash).trim()
+        }
+        vals[m.group(1)] = v
+    }
+    return vals
+}
+
+def adbguardIsDeviceTask = { org.gradle.api.Task t ->
+    String n = t.name
+    // Gradle's own Sync/Copy tasks such as application-plugin installDist are not device installs.
+    if (t instanceof org.gradle.api.tasks.AbstractCopyTask) return false
+    return n ==~ /^(install|uninstall).*/ ||
+           n ==~ /^connected.*AndroidTest.*/ ||
+           n ==~ /^deviceAndroidTest.*/ ||
+           n ==~ /^connected(Check|AndroidTest)$/
+}
+
+def adbguardRefuse = { String rule, String why, String todo, String override, String taskNames ->
+    String logFile = (adbguardEnv('XDG_STATE_HOME') ?: (System.getProperty('user.home') + '/.local/state')) + '/adbguard/refusals.log'
+    try {
+        File lf = new File(logFile)
+        lf.parentFile.mkdirs()
+        String args = gradle.startParameter.taskNames.join(' ')
+        lf.append([OffsetDateTime.now().withNano(0).toString(), System.getProperty('user.dir'),
+                   'gradle ' + args, rule, 'gradle ' + taskNames].join('\t') + '\n', 'UTF-8')
+    } catch (Throwable ignored) { /* logging must never mask the refusal */ }
+    def lines = ["adbguard: REFUSED: gradle ${taskNames}", "  Rule:      ${rule}"]
+    if (why) lines << "  Why:       ${why}"
+    if (todo) lines << "  Do instead: ${todo}"
+    lines << (override ? "  Override:  ${override} (only with the explicit consent of the device owner)" : '  Override:  none')
+    throw new GradleException(lines.join('\n'))
+}
+
+gradle.taskGraph.whenReady { graph ->
+    def hits = graph.allTasks.findAll { adbguardIsDeviceTask(it) }
+    if (hits.isEmpty()) return
+    String names = hits.collect { it.path }.unique().join(' ')
+
+    String serial = adbguardEnv('ANDROID_SERIAL')
+    if (serial.isEmpty() || !(serial ==~ /^[^\s,]+$/)) {
+        adbguardRefuse('rule 3 (explicit target)',
+            'these tasks talk to the adb server through ddmlib, not the adb CLI: bin/adb never sees them, and without exactly one ANDROID_SERIAL they install on EVERY connected device' +
+                (serial.isEmpty() ? '' : " (ANDROID_SERIAL='${serial}' is not exactly one serial)"),
+            'export ANDROID_SERIAL=<serial> (one serial; adb devices -l lists them), or build only and run: adb -s <serial> install -r <apk>',
+            '', names)
+    }
+
+    File conf = new File(adbguardConfPath())
+    if (!conf.canRead()) {
+        adbguardRefuse('configuration', "config file unreadable: ${conf}",
+            'create it (template: adbguard.conf.example) or export ADBGUARD_CONF=<file>', '', names)
+    }
+    def protectedList = (adbguardParseConf(conf)['PROTECTED'] ?: '').split(/\s+/).findAll { it }
+    if (protectedList.contains(serial) && adbguardEnv('ADBGUARD_ALLOW_PROTECTED') != '1') {
+        adbguardRefuse('rule 4 (protected device)',
+            "${serial} is a protected device (personal/QA phone): a Gradle install cannot be checked against the package-name allow-list",
+            "run it on a non-protected device or the emulator (ANDROID_SERIAL=<other serial>); to install here: adb -s ${serial} install -r <apk with an allowed package suffix>",
+            'ADBGUARD_ALLOW_PROTECTED=1', names)
+    }
+}

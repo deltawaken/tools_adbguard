@@ -42,9 +42,33 @@ another adb). When a command is allowed, stdout, stderr and the exit code are th
 
 `tests/run.sh` uses a fake adb that records its argv. No real device is ever touched.
 
-## Caveat: Gradle
+`tests/gradle.sh` runs a real Gradle (`GRADLE_BIN`, else `gradle` on the PATH, else the newest wrapper distribution in `~/.gradle`) on a throwaway project whose fake tasks are named `installDebug`, `connectedDebugAndroidTest`, ... No Android SDK is needed. On a shared machine, hold one lock for the whole script (`flock /path/to/gradle.lock tests/gradle.sh`), not one per Gradle run.
 
-`./gradlew installDebug` installs on EVERY connected device and calls the SDK adb directly, bypassing the guard. Use it to build only, then `adb -s <serial> install -r <apk>`.
+## Gradle
+
+`./gradlew installDebug` (and `install<Variant>`, `uninstall*`, `connected<Variant>AndroidTest`, `deviceAndroidTest`, `connectedCheck`) does not call the adb CLI: the Android Gradle Plugin talks to the adb server through ddmlib, so `bin/adb` never sees it, and with several devices plugged it installs on ALL of them. `gradle/adbguard.init.gradle` closes that gap. It runs when the task graph is ready, before any task executes, and refuses the build if the graph contains a task named `install*`, `uninstall*`, `connected*AndroidTest*` or `deviceAndroidTest*` (Gradle's own `Sync`/`Copy` tasks such as `installDist` are ignored) unless:
+
+- `ANDROID_SERIAL` is set to exactly one serial (no comma, no space), and
+- that serial is not in `PROTECTED` (same config file as `bin/adb`: `$ADBGUARD_CONF`, else `${XDG_CONFIG_HOME:-~/.config}/adbguard/adbguard.conf`; the file is parsed, never executed, only `KEY=value` lines), or `ADBGUARD_ALLOW_PROTECTED=1` is set.
+
+Why `ANDROID_SERIAL` is a sound target: AGP's `InstallVariantTask`, `UninstallTask` and `DeviceProviderInstrumentTestTask` read the `ANDROID_SERIAL` environment variable, and `ConnectedDeviceProvider` splits it on `,` and only keeps the matching devices (checked in the bytecode of `com.android.tools.build:gradle:9.0.1`, strings `ANDROID_SERIAL`, `Connected device with serial ... not found!`). With one serial, the task targets that device only. Other tasks (`assembleDebug`, `lint`, ...) are untouched.
+
+A refusal fails the build with the same Rule / Why / Do instead / Override message as `bin/adb` and appends a line to the same `refusals.log`. Overrides: `ADBGUARD_ALLOW_PROTECTED=1` for a protected serial; a missing or unreadable config is refused (fail closed). The package-suffix allow-list of `bin/adb` cannot be applied to a Gradle install, so for a protected device prefer `adb -s <serial> install -r <apk>`.
+
+Usage:
+
+```bash
+ANDROID_SERIAL=<serial> ./gradlew installDebug      # one device only
+```
+
+Install for every Android project of the machine (no project change):
+
+```bash
+mkdir -p ~/.gradle/init.d
+ln -sfn "$PWD/gradle/adbguard.init.gradle" ~/.gradle/init.d/adbguard.init.gradle
+```
+
+Uninstall: `rm ~/.gradle/init.d/adbguard.init.gradle`. One-off: `./gradlew --init-script gradle/adbguard.init.gradle <task>`. Limits: a convenience guard, not a sandbox. It does not apply on a machine without the symlink, to a build that disables init scripts, or to a project that renames its install tasks. With Gradle's configuration cache a cache hit does not re-run init scripts, but the environment variables read here are cache inputs, so a changed `ANDROID_SERIAL` or `ADBGUARD_*` invalidates the entry.
 
 ## Releases
 
