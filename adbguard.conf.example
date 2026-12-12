@@ -1,0 +1,18 @@
+# adbguard configuration (sourced bash file). Path read from $ADBGUARD_CONF, default ${XDG_CONFIG_HOME:-~/.config}/adbguard/adbguard.conf.
+
+# The real adb: exactly ONE, absolute path. Another adb version restarts the server for everyone.
+REAL_ADB=/path/to/Android/Sdk/platform-tools/adb
+
+# Protected devices (space-separated serials): a personal or QA phone. Only an install of a package
+# whose name ends with INSTALL_SUFFIX and read-only queries pass; the rest needs ADBGUARD_ALLOW_PROTECTED=1.
+PROTECTED="192.0.2.10:5555"
+
+# Package-name suffix allowed to be installed on a protected device.
+INSTALL_SUFFIX=".debug"
+
+# "No-cut" devices (space-separated serials): USB-only phones that may never come back after a reboot
+# or a USB-mode change. reboot, tcpip, usb, root... are refused unless ADBGUARD_ALLOW_CUT=1.
+NO_CUT="EXAMPLESERIAL0001"
+
+# Optional: explicit aapt2 (default: newest build-tools aapt2 next to REAL_ADB's SDK).
+# AAPT=/path/to/Android/Sdk/build-tools/36.0.0/aapt2

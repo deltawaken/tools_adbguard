@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# adbguard: a guard in front of the real adb. See README.md.
+# Always execs REAL_ADB (absolute path). Refusal: exit 64 + explanation on stderr + one line in refusals.log.
+set -u
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+CONF="${ADBGUARD_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/adbguard/adbguard.conf}"
+LOGFILE="${XDG_STATE_HOME:-$HOME/.local/state}/adbguard/refusals.log"
+
+REAL_ADB=""; PROTECTED=""; NO_CUT=""; INSTALL_SUFFIX=".debug"; AAPT="${ADBGUARD_AAPT:-}"
+
+refuse() { # refuse <rule> <why> <do instead> <override>
+  local rule="$1" why="$2" todo="$3" override="$4" ppid_cmd="" argv
+  printf -v argv '%q ' "${ORIG_ARGS[@]}"
+  {
+    echo "adbguard: REFUSED: adb $argv"
+    echo "  Rule:      $rule"
+    [ -n "$why" ] && echo "  Why:       $why"
+    [ -n "$todo" ] && echo "  Do instead: $todo"
+    if [ -n "$override" ]; then echo "  Override:  $override (only with the explicit consent of the device owner)"
+    else echo "  Override:  none"; fi
+  } >&2
+  ppid_cmd="$(tr '\0' ' ' </proc/$PPID/cmdline 2>/dev/null || true)"
+  mkdir -p "$(dirname "$LOGFILE")" 2>/dev/null &&
+    printf '%s\t%s\t%s\t%s\t%s\n' "$(date -Is)" "$PWD" "$ppid_cmd" "$rule" "$argv" >>"$LOGFILE" 2>/dev/null
+  exit 64
+}
+
+ORIG_ARGS=("$@")
+
+if [ ! -r "$CONF" ]; then
+  refuse "configuration" "config file unreadable: $CONF" "create it (template: adbguard.conf.example) or export ADBGUARD_CONF=<file>" ""
+fi
+# shellcheck disable=SC1090
+. "$CONF"
+[ -n "$REAL_ADB" ] && [ -x "$REAL_ADB" ] || refuse "configuration" "REAL_ADB missing or not executable in $CONF" "set REAL_ADB to the absolute path of the real adb" ""
+[ "$(readlink -f "$REAL_ADB")" = "$SELF" ] && refuse "configuration" "REAL_ADB points at the guard itself (infinite loop)" "put the SDK adb in REAL_ADB, not the ~/.local/bin/adb link" ""
+
+in_list() { local x="$1" l; for l in $2; do [ "$l" = "$x" ] && return 0; done; return 1; }
+
+# ---------- global options ----------
+i=0; SERIAL=""; TID=""; EMUFLAG=0; DFLAG=0
+while ((i < ${#ORIG_ARGS[@]})); do
+  case "${ORIG_ARGS[i]}" in
+    -s) SERIAL="${ORIG_ARGS[i+1]-}"; i=$((i+2));;
+    -t) TID="${ORIG_ARGS[i+1]-}"; i=$((i+2));;
+    -H|-P|-L) i=$((i+2));;
+    --one-device) DFLAG=1; i=$((i+2));;
+    -d) DFLAG=1; i=$((i+1));;
+    -e) EMUFLAG=1; i=$((i+1));;
+    -a|--exit-on-write-error) i=$((i+1));;
+    *) break;;
+  esac
+done
+CMD="${ORIG_ARGS[i]-}"
+REST=("${ORIG_ARGS[@]:i+1}")
+
+# ---------- device-less commands ----------
+case "$CMD" in
+  ""|devices|version|--version|-V|start-server|help|--help|-h|connect|pair|mdns) exec "$REAL_ADB" "${ORIG_ARGS[@]}";;
+  disconnect)
+    if ((${#REST[@]} == 0)); then
+      [ "${ADBGUARD_ALLOW_GLOBAL:-}" = 1 ] && exec "$REAL_ADB" "${ORIG_ARGS[@]}"
+      refuse "rule 2 (global command)" "'disconnect' with no address drops ALL wireless devices and cuts in-flight work of every other session sharing this adb server" "target one device: adb disconnect <address:port> (adb devices -l lists them)" "ADBGUARD_ALLOW_GLOBAL=1"
+    fi
+    exec "$REAL_ADB" "${ORIG_ARGS[@]}";;
+  kill-server|reconnect)
+    [ "${ADBGUARD_ALLOW_GLOBAL:-}" = 1 ] && exec "$REAL_ADB" "${ORIG_ARGS[@]}"
+    refuse "rule 2 (global command)" "'$CMD' restarts or resets the shared adb server: every session loses its devices mid-operation (and a wireless device may need re-authorisation)" "do not; for a single device: adb disconnect <addr> then adb connect <addr>" "ADBGUARD_ALLOW_GLOBAL=1";;
+esac
+
+# ---------- rule 3: explicit target ----------
+[ "$DFLAG" = 1 ] && refuse "rule 3 (explicit target)" "-d / --one-device mean 'the only attached device': a script that works with one phone hits the wrong one as soon as a second appears" "use -s <serial> instead (adb devices -l lists them)" ""
+TARGET=""
+if [ -n "$SERIAL" ]; then TARGET="$SERIAL"
+elif [ -n "$TID" ]; then
+  TARGET="$("$REAL_ADB" devices -l 2>/dev/null | awk -v t="transport_id:$TID" '{for(k=2;k<=NF;k++) if($k==t){print $1; exit}}')"
+  [ -n "$TARGET" ] || TARGET="transport:$TID"
+elif [ "$EMUFLAG" = 1 ]; then TARGET="emulator"
+elif [ -n "${ANDROID_SERIAL:-}" ]; then TARGET="$ANDROID_SERIAL"
+fi
+[ -n "$TARGET" ] || refuse "rule 3 (explicit target)" "a command with no target hits the default device; with many devices on one adb server, a loop or a forgotten -s can hit the wrong one" "add -s <serial> (adb devices -l lists them), or -e for the emulator, or export ANDROID_SERIAL" ""
+
+# ---------- shell command text ----------
+SH=""
+if [ "$CMD" = shell ]; then
+  sh_args=("${REST[@]}")
+  while ((${#sh_args[@]})) && [[ "${sh_args[0]}" =~ ^-[Tntx]$ ]]; do sh_args=("${sh_args[@]:1}"); done
+  SH="${sh_args[*]-}"
+fi
+SHELL_SEGS=()
+if [ -n "$SH" ]; then
+  s="${SH//&&/;}"; s="${s//||/;}"; s="${s//|/;}"; s="${s//$'\n'/;}"
+  IFS=';' read -ra SHELL_SEGS <<<"$s"
+fi
+
+CUT_RE="^(su([[:space:]]+[0-9a-z]+)?([[:space:]]+-c)?[[:space:]]+)?['\"]?(reboot|shutdown|poweroff|svc[[:space:]]+usb|setprop[[:space:]]+(persist\\.)?sys\\.usb\\.|settings[[:space:]]+put[[:space:]]+global[[:space:]]+adb_enabled)"
+# ---------- rule 5: no-cut device ----------
+if in_list "$TARGET" "$NO_CUT" && [ "${ADBGUARD_ALLOW_CUT:-}" != 1 ]; then
+  why=""
+  case "$CMD" in
+    reboot|tcpip|usb|root|unroot|remount|disable-verity|enable-verity) why="'$CMD'";;
+    shell)
+      for seg in "${SHELL_SEGS[@]}"; do
+        seg="${seg#"${seg%%[![:space:]]*}"}"
+        if [[ "$seg" =~ $CUT_RE ]]; then
+          why="'shell $seg'"; break
+        fi
+      done;;
+  esac
+  [ -n "$why" ] && refuse "rule 5 (no-cut device)" "$why on $TARGET, a USB-only device: a reboot or USB-mode change can drop it from adb, and it may never come back without a manual replug" "use another device; do not reboot or change the USB mode of this one" "ADBGUARD_ALLOW_CUT=1"
+fi
+
+# ---------- rule 4: protected device ----------
+find_aapt() {
+  [ -n "$AAPT" ] && [ -x "$AAPT" ] && { echo "$AAPT"; return; }
+  local sdk; sdk="$(dirname "$(dirname "$REAL_ADB")")"
+  ls -d "$sdk"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1
+}
+apk_allowed() { # package name via aapt2 if possible, else the file name must not contain "release"
+  local apk="$1" aapt name=""
+  aapt="$(find_aapt)"
+  if [ -n "$aapt" ] && [ -f "$apk" ]; then name="$("$aapt" dump packagename "$apk" 2>/dev/null | head -1)"; fi
+  if [ -n "$name" ]; then [[ "$name" == *"$INSTALL_SUFFIX" ]]; return; fi
+  local base="${apk##*/}"; [[ "${base,,}" != *release* ]]
+}
+protected_ok() {
+  case "$CMD" in
+    get-state|get-serialno) return 0;;
+    logcat)
+      local a d=0; for a in "${REST[@]}"; do case "$a" in -d) d=1;; -c|-G|-P|--clear) return 1;; esac; done
+      ((d)); return;;
+    install|install-multiple)
+      local a r=0 n=0
+      for a in "${REST[@]}"; do
+        case "$a" in
+          -r) r=1;; -d) ;;
+          -*) return 1;;
+          *) n=$((n+1)); apk_allowed "$a" || return 1;;
+        esac
+      done
+      [ "$r" = 1 ] || return 1
+      if [ "$CMD" = install ]; then ((n == 1)); else ((n >= 1)); fi
+      return;;
+    shell)
+      [ -n "$SH" ] || return 1
+      [[ "$SH" == *[\`\<\>\&]* || "$SH" == *'$('* ]] && return 1
+      local idx=0 seg
+      [[ "$SH" == *\;* ]] && return 1
+      # segments: the first is the command, the others must be read-only filters
+      local first_seg=1 W
+      for seg in "${SHELL_SEGS[@]}"; do
+        read -ra W <<<"$seg"
+        ((${#W[@]})) || return 1
+        if ((first_seg)); then
+          first_seg=0
+          case "${W[0]}" in
+            getprop) ;;
+            dumpsys)
+              local t; for t in "${W[@]:1}"; do
+                case "$t" in set|unplug|reset|force-idle|unforce|enable|disable|step|whitelist|monitor|cancel|stop|start|reload|fuzz) return 1;; esac
+              done;;
+            pm) [[ "${W[1]-}" == list || "${W[1]-}" == path ]] || return 1;;
+            cmd) [[ "${W[1]-}" == package && "${W[2]-}" == resolve-activity ]] || return 1;;
+            *) return 1;;
+          esac
+        else
+          case "${W[0]}" in grep|egrep|head|tail|wc|sort|cut|uniq) ;; *) return 1;; esac
+        fi
+      done
+      return 0;;
+  esac
+  return 1
+}
+if in_list "$TARGET" "$PROTECTED" && [ "${ADBGUARD_ALLOW_PROTECTED:-}" != 1 ]; then
+  protected_ok || refuse "rule 4 (protected device)" "$TARGET is a protected device (personal/QA phone): '$CMD ${SH:-${REST[*]-}}' is not on the allow-list (install -r of a *$INSTALL_SUFFIX package, read-only queries: dumpsys, getprop, pm list|path, logcat -d, get-state)" "run it on a non-protected device or the emulator (-s <serial>); to install here: adb -s $TARGET install -r <apk with a *$INSTALL_SUFFIX package>" "ADBGUARD_ALLOW_PROTECTED=1"
+fi
+
+exec "$REAL_ADB" "${ORIG_ARGS[@]}"
